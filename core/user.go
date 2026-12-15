@@ -70,11 +70,7 @@ func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo
 			tc := v.(*counter.TrafficCounter)
 			tc.Delete(user)
 		}
-		if v, ok := vc.dispatcher.LinkManagers.Load(user); ok {
-			lm := v.(*dispatcher.LinkManager)
-			lm.CloseAll()
-			vc.dispatcher.LinkManagers.Delete(user)
-		}
+		vc.dispatcher.UnregisterUser(user)
 	}
 	return nil
 }
@@ -87,9 +83,7 @@ func (vc *V2Core) CloseUserLinks(tag string, users []panel.UserInfo) {
 	}
 	for i := range users {
 		user := format.UserTag(tag, users[i].Uuid)
-		if v, ok := vc.dispatcher.LinkManagers.LoadAndDelete(user); ok {
-			v.(*dispatcher.LinkManager).CloseAll()
-		}
+		vc.dispatcher.CloseUserLinks(user)
 	}
 }
 
@@ -260,6 +254,7 @@ func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 		if err != nil {
 			return 0, err
 		}
+		v.dispatcher.RegisterUser(mUser)
 	}
 	return len(users), nil
 }

@@ -148,7 +148,15 @@ func (*DefaultDispatcher) Start() error {
 func (*DefaultDispatcher) Close() error { return nil }
 
 // Created atomically: two first connections must not each store one and orphan it.
-func (d *DefaultDispatcher) getLinkManager(email string) *LinkManager {
+func (d *DefaultDispatcher) getLinkManager(user *protocol.MemoryUser) *LinkManager {
+	email := user.Email
+	if requiresRegistration(user) {
+		v, ok := d.LinkManagers.Load(email)
+		if !ok || v.(*LinkManager).user != user {
+			return nil
+		}
+		return v.(*LinkManager)
+	}
 	if v, ok := d.LinkManagers.Load(email); ok {
 		return v.(*LinkManager)
 	}
@@ -211,7 +219,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			common.Interrupt(inboundLink.Reader)
 			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		lm := d.getLinkManager(user.Email)
+		lm := d.getLinkManager(user)
 		managedWriter := &ManagedWriter{
 			writer:   uplinkWriter,
 			manager:  lm,
@@ -219,7 +227,13 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			ip:       strings.TrimPrefix(sessionInbound.Source.Address.IP().String(), "::ffff:"),
 			conn:     sessionInbound.Conn,
 		}
-		lm.AddLink(managedWriter, outboundLink.Reader)
+		if lm == nil || !lm.AddLink(managedWriter, outboundLink.Reader) {
+			common.Close(outboundLink.Writer)
+			common.Close(inboundLink.Writer)
+			common.Interrupt(outboundLink.Reader)
+			common.Interrupt(inboundLink.Reader)
+			return nil, nil, nil, errors.New("user removed")
+		}
 		inboundLink.Writer = managedWriter
 		if w != nil {
 			sessionInbound.CanSpliceCopy = 3
@@ -379,12 +393,17 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			common.Interrupt(outbound.Reader)
 			return errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		lm := d.getLinkManager(user.Email)
+		lm := d.getLinkManager(user)
 		managedWriter := &ManagedWriter{
 			writer:  outbound.Writer,
 			manager: lm,
 			ip:      strings.TrimPrefix(sessionInbound.Source.Address.IP().String(), "::ffff:"),
 			conn:    sessionInbound.Conn,
+		}
+		if lm == nil {
+			common.Close(outbound.Writer)
+			common.Interrupt(outbound.Reader)
+			return errors.New("user removed")
 		}
 		outbound.Writer = managedWriter
 		// Closing a DispatchLink client may not disconnect it, so fail the next read after CloseAll
@@ -404,7 +423,9 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},
 			Counter: &ts.UpCounter,
 		}
-		lm.AddLink(managedWriter, outbound.Reader)
+		if !lm.AddLink(managedWriter, outbound.Reader) {
+			return errors.New("user removed")
+		}
 		outbound.Writer = &dispatcher.SizeStatWriter{
 			Counter: downcounter,
 			Writer:  outbound.Writer,
