@@ -7,6 +7,8 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/proxy/tuic"
 )
 
 type fakeConn struct {
@@ -86,5 +88,32 @@ func TestLinkWithoutConn(t *testing.T) {
 	m.CloseAll()
 	if !w.killed.Load() {
 		t.Fatal("link was not killed")
+	}
+}
+
+func TestRegisteredUserLinkLifecycle(t *testing.T) {
+	d := new(DefaultDispatcher)
+	user := &protocol.MemoryUser{Email: "test", Account: &tuic.MemoryAccount{}}
+	d.RegisterUser(user)
+	m := d.getLinkManager(user)
+	if m == nil {
+		t.Fatal("registered user rejected")
+	}
+	w := &ManagedWriter{writer: nopWriter{}, manager: m, ip: "192.0.2.1"}
+	if !m.AddLink(w, nil) || len(m.IPs()) != 1 {
+		t.Fatal("connection not tracked")
+	}
+	d.CloseUserLinks(user.Email)
+	if !w.killed.Load() || d.getLinkManager(user) == nil {
+		t.Fatal("speed change should only close active links")
+	}
+	next := &protocol.MemoryUser{Email: user.Email, Account: &tuic.MemoryAccount{}}
+	d.RegisterUser(next)
+	if d.getLinkManager(user) != nil || d.getLinkManager(next) == nil {
+		t.Fatal("stale user accepted or replacement rejected")
+	}
+	d.UnregisterUser(next.Email)
+	if d.getLinkManager(next) != nil {
+		t.Fatal("removed user accepted")
 	}
 }

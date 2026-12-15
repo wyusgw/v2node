@@ -2,13 +2,16 @@ package dispatcher
 
 import (
 	"io"
-	sync "sync"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/proxy/anytls"
+	"github.com/xtls/xray-core/proxy/tuic"
 )
 
 type ManagedWriter struct {
@@ -75,22 +78,62 @@ func (w *ManagedWriter) Interrupt() {
 	common.Interrupt(w.writer)
 }
 
+// TUIC and AnyTLS streams can outlive a removed account. Bind them to the
+// registered user instance, while retaining IP tracking for every protocol.
+func requiresRegistration(user *protocol.MemoryUser) bool {
+	switch user.Account.(type) {
+	case *tuic.MemoryAccount, *anytls.MemoryAccount:
+		return true
+	}
+	return false
+}
+
+func (d *DefaultDispatcher) RegisterUser(user *protocol.MemoryUser) {
+	if !requiresRegistration(user) {
+		return
+	}
+	if old, ok := d.LinkManagers.Swap(user.Email, &LinkManager{user: user}); ok {
+		old.(*LinkManager).CloseAll()
+	}
+}
+
+func (d *DefaultDispatcher) UnregisterUser(email string) {
+	if old, ok := d.LinkManagers.LoadAndDelete(email); ok {
+		old.(*LinkManager).CloseAll()
+	}
+}
+
+// A speed change disconnects current streams but keeps the account active.
+func (d *DefaultDispatcher) CloseUserLinks(email string) {
+	if old, ok := d.LinkManagers.Load(email); ok {
+		m := old.(*LinkManager)
+		if d.LinkManagers.CompareAndSwap(email, m, &LinkManager{user: m.user}) {
+			m.CloseAll()
+		}
+	}
+}
+
 type LinkManager struct {
+	user   *protocol.MemoryUser
 	links  map[*ManagedWriter]buf.Reader
 	mu     sync.RWMutex
 	closed bool
 }
 
-func (m *LinkManager) AddLink(writer *ManagedWriter, reader buf.Reader) {
+func (m *LinkManager) AddLink(writer *ManagedWriter, reader buf.Reader) bool {
 	m.mu.Lock()
 	closed := m.closed
 	if !closed {
+		if m.links == nil {
+			m.links = make(map[*ManagedWriter]buf.Reader)
+		}
 		m.links[writer] = reader
 	}
 	m.mu.Unlock()
 	if closed {
 		killLink(writer, reader)
 	}
+	return !closed
 }
 
 func (m *LinkManager) RemoveWriter(writer *ManagedWriter) {
@@ -110,7 +153,7 @@ func (m *LinkManager) CloseAll() {
 	m.closed = true
 
 	links := m.links
-	m.links = make(map[*ManagedWriter]buf.Reader)
+	m.links = nil
 	m.mu.Unlock()
 
 	for w, r := range links {
