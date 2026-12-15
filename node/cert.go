@@ -91,8 +91,8 @@ func (c *Controller) requestCert() error {
 			}
 			return fmt.Errorf("tls cert or tls key not exist")
 		}
-		if fileContentIs(cert.CertFile, cert.TlsCert) && fileContentIs(cert.KeyFile, cert.TlsKey) {
-			return nil
+		if _, err := tls.X509KeyPair([]byte(cert.TlsCert), []byte(cert.TlsKey)); err != nil {
+			return fmt.Errorf("invalid remote certificate: %w", err)
 		}
 		if err := os.WriteFile(cert.CertFile, []byte(cert.TlsCert), 0644); err != nil {
 			return fmt.Errorf("write remote cert error: %s", err)
@@ -135,11 +135,6 @@ func certUsable(certPath, keyPath, domain string, requireCA bool) bool {
 		return false
 	}
 	return true
-}
-
-func fileContentIs(path, content string) bool {
-	data, err := os.ReadFile(path)
-	return err == nil && string(data) == content
 }
 
 // ECDSA P-256: RSA-2048 signing per handshake dominated CPU on busy nodes.
